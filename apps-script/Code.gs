@@ -11,12 +11,27 @@
 const SHEET_BUDGET = '예산';
 const SHEET_EXPENSE = '지출';
 const SHEET_HISTORY = '변경이력';
+const SHEET_USERS = '사용자';
 
 const HEADERS = {
   [SHEET_BUDGET]: ['부서', '항목', '연간예산'],
   [SHEET_EXPENSE]: ['ID', '일자', '부서', '항목', '금액', '내용', '작성자', '상태', '수정일시'],
   [SHEET_HISTORY]: ['일시', '작업', '대상ID', '이전값', '새값'],
+  [SHEET_USERS]: ['아이디', '비밀번호해시', '솔트', '부서', '권한', '가입일시'],
 };
+
+// ── 로그인 (prd.md 9장)
+// ⚠️ admin / admin 은 사용자가 요청한 기본 관리자 계정이다. 공개 저장소에 적혀 있으므로 누구나 아는 값이다 (prd.md 7장 5번).
+const ROLE_ADMIN = 'admin';
+const ROLE_USER = 'user';
+const ADMIN_DEPT = '전체';
+const DEFAULT_ADMIN_ID = 'admin';
+const DEFAULT_ADMIN_PASSWORD = 'admin';
+const SESSION_TTL_SEC = 21600;   // 세션 유지 6시간 (요청마다 연장)
+const HASH_ROUNDS = 200;         // 비밀번호 해시 반복 횟수
+const LOGIN_MAX_FAIL = 5;        // 같은 아이디 연속 실패 허용 횟수
+const LOGIN_LOCK_SEC = 300;      // 초과 시 잠금 시간
+const USER_TEXT_COLS = [1, 2, 3, 4, 5, 6];
 
 const STATUS_ACTIVE = '정상';
 const STATUS_DELETED = '삭제';
@@ -141,14 +156,20 @@ function buildSheets_(ss) {
     moneyCols: [],
   });
 
+  // 사용자 (기본 관리자만)
+  writeTable_(getOrCreateSheet_(ss, SHEET_USERS), HEADERS[SHEET_USERS], [defaultAdminRow_()], {
+    textCols: USER_TEXT_COLS,
+    moneyCols: [],
+  });
+
   // 시트 순서 정리 + 비어 있는 기본 시트(시트1/Sheet1) 제거
-  [SHEET_BUDGET, SHEET_EXPENSE, SHEET_HISTORY].forEach(function (name, i) {
+  [SHEET_BUDGET, SHEET_EXPENSE, SHEET_HISTORY, SHEET_USERS].forEach(function (name, i) {
     ss.setActiveSheet(ss.getSheetByName(name));
     ss.moveActiveSheet(i + 1);
   });
   removeEmptyDefaultSheets_(ss);
 
-  Logger.log('초기화 완료 — 예산 %s줄, 지출 %s건, 변경이력 0건', DEMO_BUDGETS.length, expenseRows.length);
+  Logger.log('초기화 완료 — 예산 %s줄, 지출 %s건, 변경이력 0건, 사용자 1명(admin)', DEMO_BUDGETS.length, expenseRows.length);
 }
 
 function writeTable_(sh, headers, rows, opts) {
@@ -195,29 +216,175 @@ function removeEmptyDefaultSheets_(ss) {
 // 요청: POST, Content-Type: text/plain, 본문 = JSON 문자열 { action, ...인자 }
 // 응답: { ok: true, data, warnings } 또는 { ok: false, error }
 
+// access: public = 누구나, user = 로그인 필요, admin = 관리자만
 const ACTIONS = {
-  meta: apiMeta_,
-  list: apiList_,
-  summary: apiSummary_,
-  history: apiHistory_,
-  create: apiCreate_,
-  update: apiUpdate_,
-  delete: apiDelete_,
+  depts: { fn: apiDepts_, access: 'public' },
+  signup: { fn: apiSignup_, access: 'public' },
+  login: { fn: apiLogin_, access: 'public' },
+  me: { fn: apiMe_, access: 'user' },
+  logout: { fn: apiLogout_, access: 'user' },
+  meta: { fn: apiMeta_, access: 'user' },
+  list: { fn: apiList_, access: 'user' },
+  summary: { fn: apiSummary_, access: 'user' },
+  history: { fn: apiHistory_, access: 'user' },
+  create: { fn: apiCreate_, access: 'admin' },
+  update: { fn: apiUpdate_, access: 'admin' },
+  delete: { fn: apiDelete_, access: 'admin' },
 };
 
 function doPost(e) {
   let out;
   try {
     const req = parseRequest_(e);
-    const handler = Object.prototype.hasOwnProperty.call(ACTIONS, req.action) ? ACTIONS[req.action] : null;
-    if (!handler) throw userError_('알 수 없는 요청입니다: ' + req.action);
-    const result = handler(req);
+    const def = Object.prototype.hasOwnProperty.call(ACTIONS, req.action) ? ACTIONS[req.action] : null;
+    if (!def) throw userError_('알 수 없는 요청입니다: ' + req.action);
+    let session = null;
+    if (def.access !== 'public') {
+      session = getSession_(req.token);
+      if (def.access === 'admin' && session.role !== ROLE_ADMIN) throw userError_('관리자만 할 수 있는 작업입니다.');
+    }
+    const result = def.fn(req, session);
     out = { ok: true, data: result.data, warnings: result.warnings || [] };
   } catch (err) {
     if (!err.isUser) console.error(err && err.stack ? err.stack : err);
     out = { ok: false, error: err.isUser ? err.message : '서버 오류: ' + err.message };
+    if (err.code) out.code = err.code;
   }
   return json_(out);
+}
+
+// ───────────────────────── 로그인·회원가입 ─────────────────────────
+
+// ── depts: 가입 화면용 부서 목록 (로그인 전)
+function apiDepts_() {
+  return { data: unique_(readBudgets_().map(function (b) { return b.dept; })) };
+}
+
+// ── signup: 아이디·비밀번호·부서로 가입 → 바로 로그인 세션
+function apiSignup_(req) {
+  const id = cleanText_(req.id).toLowerCase();
+  if (!/^[a-z0-9_]{3,20}$/.test(id)) throw userError_('아이디는 영문 소문자·숫자·_ 로 3~20자 입력하세요.');
+  const password = typeof req.password === 'string' ? req.password : '';
+  if (password.length < 4 || password.length > 64) throw userError_('비밀번호는 4~64자로 입력하세요.');
+  const dept = cleanText_(req.dept);
+  if (apiDepts_().data.indexOf(dept) < 0) throw userError_('부서를 선택하세요.');
+
+  const sh = ensureUsersSheet_();
+  return withLock_(function () {
+    if (readUsers_().some(function (u) { return u.id === id; })) throw userError_('이미 사용 중인 아이디입니다.');
+    writeRow_(sh, sh.getLastRow() + 1, makeUserRow_(id, password, dept, ROLE_USER), USER_TEXT_COLS, []);
+    SpreadsheetApp.flush();
+    return { data: createSession_({ id: id, dept: dept, role: ROLE_USER }) };
+  });
+}
+
+// ── login: 아이디·비밀번호 확인 → 세션 토큰
+function apiLogin_(req) {
+  const id = cleanText_(req.id).toLowerCase();
+  const password = typeof req.password === 'string' ? req.password : '';
+  if (!id || !password) throw userError_('아이디와 비밀번호를 입력하세요.');
+
+  const cache = CacheService.getScriptCache();
+  const failKey = 'fail:' + id;
+  const fails = Number(cache.get(failKey) || 0);
+  if (fails >= LOGIN_MAX_FAIL) throw userError_('로그인 실패가 많아 잠시 잠겼습니다. 5분 뒤 다시 시도하세요.');
+
+  ensureUsersSheet_();
+  const user = readUsers_().filter(function (u) { return u.id === id; })[0];
+  if (!user || hashPassword_(password, user.salt) !== user.hash) {
+    cache.put(failKey, String(fails + 1), LOGIN_LOCK_SEC);
+    throw userError_('아이디 또는 비밀번호가 올바르지 않습니다.');
+  }
+  cache.remove(failKey);
+  return { data: createSession_(user) };
+}
+
+function apiMe_(req, session) {
+  return { data: session };
+}
+
+function apiLogout_(req) {
+  CacheService.getScriptCache().remove('sess:' + req.token);
+  return { data: true };
+}
+
+/** 세션 만들기: 임의 토큰 → CacheService 에 { id, dept, role } 보관 */
+function createSession_(user) {
+  const session = { id: user.id, dept: user.dept, role: user.role };
+  const token = (Utilities.getUuid() + Utilities.getUuid()).replace(/-/g, '');
+  CacheService.getScriptCache().put('sess:' + token, JSON.stringify(session), SESSION_TTL_SEC);
+  return Object.assign({ token: token }, session);
+}
+
+/** 토큰 확인. 없거나 만료되면 code:'AUTH' 오류 → 화면이 로그인 화면으로 돌아간다 */
+function getSession_(token) {
+  if (typeof token !== 'string' || !/^[0-9a-f]{64}$/.test(token)) throw authError_('로그인이 필요합니다.');
+  const cache = CacheService.getScriptCache();
+  const raw = cache.get('sess:' + token);
+  if (!raw) throw authError_('로그인이 만료되었습니다. 다시 로그인하세요.');
+  cache.put('sess:' + token, raw, SESSION_TTL_SEC); // 사용할 때마다 연장
+  return Object.assign({ token: token }, JSON.parse(raw));
+}
+
+function isAdmin_(session) {
+  return !!session && session.role === ROLE_ADMIN;
+}
+
+/** 사용자 시트가 없거나 비어 있으면 만들고 기본 관리자(admin/admin)를 넣는다 */
+function ensureUsersSheet_() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const existing = ss.getSheetByName(SHEET_USERS);
+  if (existing && existing.getLastRow() >= 2) return existing;
+  return withLock_(function () {
+    let sh = ss.getSheetByName(SHEET_USERS);
+    if (sh && sh.getLastRow() >= 2) return sh;
+    sh = sh || ss.insertSheet(SHEET_USERS);
+    writeTable_(sh, HEADERS[SHEET_USERS], [defaultAdminRow_()], { textCols: USER_TEXT_COLS, moneyCols: [] });
+    SpreadsheetApp.flush();
+    return sh;
+  });
+}
+
+function defaultAdminRow_() {
+  return makeUserRow_(DEFAULT_ADMIN_ID, DEFAULT_ADMIN_PASSWORD, ADMIN_DEPT, ROLE_ADMIN);
+}
+
+function makeUserRow_(id, password, dept, role) {
+  const salt = Utilities.getUuid();
+  return [id, hashPassword_(password, salt), salt, dept, role, nowString_()];
+}
+
+function readUsers_() {
+  const sh = getSheet_(SHEET_USERS);
+  if (sh.getLastRow() < 2) return [];
+  return sh.getRange(2, 1, sh.getLastRow() - 1, HEADERS[SHEET_USERS].length).getValues()
+    .map(function (v, i) {
+      return {
+        row: i + 2,
+        id: String(v[0]).trim().toLowerCase(),
+        hash: String(v[1]).trim(),
+        salt: String(v[2]).trim(),
+        dept: String(v[3]).trim(),
+        role: String(v[4]).trim() === ROLE_ADMIN ? ROLE_ADMIN : ROLE_USER,
+      };
+    })
+    .filter(function (u) { return u.id; });
+}
+
+/** 비밀번호 해시: SHA-256(솔트:비밀번호) 를 여러 번 반복 */
+function hashPassword_(password, salt) {
+  let h = salt + ':' + password;
+  for (let i = 0; i < HASH_ROUNDS; i++) {
+    const bytes = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, h, Utilities.Charset.UTF_8);
+    h = bytes.map(function (b) { return ('0' + (b & 0xff).toString(16)).slice(-2); }).join('');
+  }
+  return h;
+}
+
+function authError_(message) {
+  const err = userError_(message);
+  err.code = 'AUTH';
+  return err;
 }
 
 /** 주소가 살아 있는지 브라우저로 열어 확인하는 용도 */
@@ -238,20 +405,21 @@ function parseRequest_(e) {
   return req;
 }
 
-// ── meta: 부서·항목 목록 (드롭다운용)
-function apiMeta_() {
+// ── meta: 부서·항목 목록 (드롭다운용). 일반 사용자는 자기 부서만.
+function apiMeta_(req, session) {
   const budgets = readBudgets_();
+  const depts = unique_(budgets.map(function (b) { return b.dept; }));
   return {
     data: {
-      depts: unique_(budgets.map(function (b) { return b.dept; })),
+      depts: isAdmin_(session) ? depts : depts.filter(function (d) { return d === session.dept; }),
       items: unique_(budgets.map(function (b) { return b.item; })),
     },
   };
 }
 
 // ── list: 지출 목록 (필터: dept, item, from, to, includeDeleted)
-function apiList_(req) {
-  const f = readFilter_(req);
+function apiList_(req, session) {
+  const f = readFilter_(req, session);
   const rows = readExpenses_()
     .filter(function (x) { return matchFilter_(x, f) && (f.includeDeleted || x.status === STATUS_ACTIVE); })
     .sort(function (a, b) {
@@ -264,8 +432,8 @@ function apiList_(req) {
 
 // ── summary: 항목별 예산 대비 집행률 (필터: dept, item, from, to)
 //    예산은 연간 고정값, 기간 필터는 집행액에만 적용한다.
-function apiSummary_(req) {
-  const f = readFilter_(req);
+function apiSummary_(req, session) {
+  const f = readFilter_(req, session);
   const budgets = readBudgets_().filter(function (b) {
     return (!f.dept || b.dept === f.dept) && (!f.item || b.item === f.item);
   });
@@ -307,8 +475,9 @@ function makeSummaryRow_(item, budget, spent, overDepts) {
   return { item: item, budget: budget, spent: spent, remaining: budget - spent, rate: rate, level: level, overDepts: overDepts };
 }
 
-// ── history: 변경이력 (필터: id, limit) 최근 순
-function apiHistory_(req) {
+// ── history: 변경이력 (필터: id, limit) 최근 순. 일반 사용자는 자기 부서 지출의 이력만.
+function apiHistory_(req, session) {
+  const ownDept = isAdmin_(session) ? '' : session.dept;
   const id = req.id ? String(req.id).trim() : '';
   let limit = req.limit === undefined ? 50 : Number(req.limit);
   if (!Number.isInteger(limit) || limit < 1) throw userError_('limit 은 1 이상의 정수여야 합니다.');
@@ -320,12 +489,15 @@ function apiHistory_(req) {
   for (let i = values.length - 1; i >= 0 && rows.length < limit; i--) {
     const v = values[i];
     if (id && String(v[2]) !== id) continue;
+    const before = parseJsonCell_(v[3]);
+    const after = parseJsonCell_(v[4]);
+    if (ownDept && !((before && before.dept === ownDept) || (after && after.dept === ownDept))) continue;
     rows.push({
       at: toDateTimeStr_(v[0]),
       action: String(v[1]),
       targetId: String(v[2]),
-      before: parseJsonCell_(v[3]),
-      after: parseJsonCell_(v[4]),
+      before: before,
+      after: after,
     });
   }
   return { data: rows };
@@ -583,9 +755,10 @@ function publicExpense_(x) {
 
 // ───────────────────────── 필터 ─────────────────────────
 
-function readFilter_(req) {
+/** 조회 필터. 일반 사용자는 요청한 부서를 무시하고 자기 부서로 고정한다 (서버에서 강제). */
+function readFilter_(req, session) {
   const f = {
-    dept: req.dept ? String(req.dept).trim() : '',
+    dept: session && !isAdmin_(session) ? session.dept : (req.dept ? String(req.dept).trim() : ''),
     item: req.item ? String(req.item).trim() : '',
     from: req.from ? String(req.from).trim() : '',
     to: req.to ? String(req.to).trim() : '',
@@ -659,8 +832,27 @@ function testDeleteInvalid() {
   logApi_({ action: 'delete', id: 'E9999' });   // 없는 ID
 }
 
-function logApi_(payload) {
-  const res = doPost({ postData: { contents: JSON.stringify(payload) } });
+// 로그인·권한 확인 (시트를 바꾸지 않는다)
+function testAuth() {
+  logApi_({ action: 'list' }, null);                                         // 토큰 없음 → AUTH
+  logApi_({ action: 'login', id: 'admin', password: 'wrong' }, null);        // 비밀번호 틀림
+  logApi_({ action: 'login', id: 'admin', password: DEFAULT_ADMIN_PASSWORD }, null); // 성공
+  logApi_({ action: 'signup', id: 'A!', password: '1234', dept: '기획팀' }, null);  // 아이디 형식 오류
+  logApi_({ action: 'signup', id: 'admin', password: '1234', dept: '기획팀' }, null); // 중복 아이디
+}
+// 일반 사용자 범위: 영업팀 사용자 세션을 직접 만들어 확인 (시트를 바꾸지 않는다)
+function testUserScope() {
+  const token = createSession_({ id: 'scope_test', dept: '영업팀', role: ROLE_USER }).token;
+  logApi_({ action: 'summary', dept: '기획팀' }, token);   // 기획팀을 요청해도 영업팀만
+  logApi_({ action: 'meta' }, token);                       // 부서 목록에 영업팀만
+  logApi_({ action: 'create', date: '2026-12-01', dept: '영업팀', item: '회의비', amount: 1000, memo: '', author: 'x' }, token); // 관리자 전용
+}
+
+/** 편집기 테스트용 요청. token 을 생략하면 관리자 세션을 만들어 쓴다. null 이면 토큰 없이 보낸다. */
+function logApi_(payload, token) {
+  if (token === undefined) token = createSession_({ id: DEFAULT_ADMIN_ID, dept: ADMIN_DEPT, role: ROLE_ADMIN }).token;
+  const body = token ? Object.assign({ token: token }, payload) : payload;
+  const res = doPost({ postData: { contents: JSON.stringify(body) } });
   Logger.log('%s\n%s', JSON.stringify(payload), res.getContent());
 }
 

@@ -65,12 +65,14 @@
     if (!API_URL) {
       throw new Error('docs/config.js 에 웹앱 주소(API_URL)가 없습니다. Apps Script 배포 후 주소를 넣어 주세요.');
     }
+    const payload = Object.assign({ action: action }, params || {});
+    if (session && session.token) payload.token = session.token; // 로그인 토큰 (서버가 부서·권한을 판단)
     let res;
     try {
       res = await fetch(API_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify(Object.assign({ action: action }, params || {})),
+        body: JSON.stringify(payload),
       });
     } catch (err) {
       throw new Error('서버에 연결하지 못했습니다. 웹앱 주소와 배포 설정(실행: 나 / 액세스: 모든 사용자)을 확인하세요.');
@@ -82,8 +84,33 @@
     } catch (err) {
       throw new Error('서버 응답을 읽지 못했습니다. 웹앱 주소가 /exec 로 끝나는지, 최신 버전으로 배포했는지 확인하세요.');
     }
-    if (!body.ok) throw new Error(body.error || '알 수 없는 오류가 발생했습니다.');
+    if (!body.ok) {
+      // 토큰이 없거나 만료됨 → 로그인 화면으로
+      if (body.code === 'AUTH' && session) { clearSession(); showAuth(body.error, 'error'); }
+      throw new Error(body.error || '알 수 없는 오류가 발생했습니다.');
+    }
     return body;
+  }
+
+  // ───────────── 로그인 세션 ─────────────
+  // 토큰만 sessionStorage 에 둔다 (탭을 닫으면 사라짐). 부서·권한은 서버가 토큰으로 다시 확인한다.
+
+  const SESSION_KEY = 'teamBudget.session';
+  let session = loadSession();
+
+  function loadSession() {
+    try { return JSON.parse(sessionStorage.getItem(SESSION_KEY)) || null; } catch (err) { return null; }
+  }
+  function saveSession(s) {
+    session = s;
+    try { sessionStorage.setItem(SESSION_KEY, JSON.stringify(s)); } catch (err) { /* 무시 */ }
+  }
+  function clearSession() {
+    session = null;
+    try { sessionStorage.removeItem(SESSION_KEY); } catch (err) { /* 무시 */ }
+  }
+  function isAdmin() {
+    return !!session && session.role === 'admin';
   }
 
   // ───────────── 화면 도우미 ─────────────
@@ -108,7 +135,9 @@
     [ui.summaryCard, ui.listCard, $('history-card')].forEach(function (c) { c.classList.toggle('loading', on); });
   }
 
+  /** 첫 번째 옵션(전체/선택)만 남기고 다시 채운다 — 다른 계정으로 다시 로그인할 때를 위해 */
   function fillSelect(select, values) {
+    while (select.options.length > 1) select.remove(1);
     values.forEach(function (v) {
       const opt = el('option', { text: v });
       opt.value = v;
@@ -195,7 +224,7 @@
         b.addEventListener('click', function () { onClick(b); });
         buttons.appendChild(b);
       }
-      if (r.status === '정상') {
+      if (r.status === '정상' && isAdmin()) { // 등록·수정·삭제는 관리자만 (서버도 막는다)
         addButton('수정', '', function () { startEdit(r); });
         addButton('삭제', 'danger', function (b) { deleteExpense(r, b); });
       }
@@ -509,12 +538,122 @@
     }
   }
 
-  async function init() {
-    ui.summaryBody.appendChild(emptyRow(6, '불러오는 중…'));
-    ui.listBody.appendChild(emptyRow(LIST_COLS, '불러오는 중…'));
-    ui.historyBody.appendChild(emptyRow(HISTORY_COLS, '불러오는 중…'));
+  // ───────────── 로그인·회원가입 화면 ─────────────
+
+  const auth = {
+    view: $('auth-view'),
+    app: $('app-view'),
+    message: $('auth-message'),
+    tabLogin: $('tab-login'),
+    tabSignup: $('tab-signup'),
+    loginForm: $('login-form'),
+    loginId: $('login-id'),
+    loginPw: $('login-pw'),
+    loginSubmit: $('login-submit'),
+    signupForm: $('signup-form'),
+    signupId: $('signup-id'),
+    signupPw: $('signup-pw'),
+    signupDept: $('signup-dept'),
+    signupSubmit: $('signup-submit'),
+    userBar: $('user-bar'),
+    userName: $('user-name'),
+    userRole: $('user-role'),
+    logout: $('logout'),
+  };
+
+  function authMessage(text, kind) {
+    auth.message.textContent = text || '';
+    auth.message.className = text ? (kind || 'info') : '';
+  }
+
+  function showAuth(message, kind) {
+    auth.app.hidden = true;
+    auth.userBar.hidden = true;
+    auth.view.hidden = false;
+    auth.loginPw.value = '';
+    auth.signupPw.value = '';
+    authMessage(message, kind);
+    switchTab('login');
+  }
+
+  function switchTab(which) {
+    const signup = which === 'signup';
+    auth.tabLogin.classList.toggle('active', !signup);
+    auth.tabSignup.classList.toggle('active', signup);
+    auth.loginForm.hidden = signup;
+    auth.signupForm.hidden = !signup;
+    if (signup && auth.signupDept.options.length <= 1) {
+      api('depts').then(function (res) { fillSelect(auth.signupDept, res.data); })
+        .catch(function (err) { authMessage(err.message, 'error'); });
+    }
+    (signup ? auth.signupId : auth.loginId).focus();
+  }
+
+  async function submitAuth(e, kind) {
+    e.preventDefault();
+    const isSignup = kind === 'signup';
+    const id = (isSignup ? auth.signupId : auth.loginId).value.trim().toLowerCase();
+    const pw = (isSignup ? auth.signupPw : auth.loginPw).value;
+    if (!id || !pw) { authMessage('아이디와 비밀번호를 입력하세요.', 'error'); return; }
+    if (isSignup) {
+      if (!/^[a-z0-9_]{3,20}$/.test(id)) { authMessage('아이디는 영문 소문자·숫자·_ 로 3~20자 입력하세요.', 'error'); return; }
+      if (pw.length < 4) { authMessage('비밀번호는 4자 이상 입력하세요.', 'error'); return; }
+      if (!auth.signupDept.value) { authMessage('부서를 선택하세요.', 'error'); return; }
+    }
+    const button = isSignup ? auth.signupSubmit : auth.loginSubmit;
+    const label = button.textContent;
+    button.disabled = true;
+    button.textContent = '확인 중…';
+    try {
+      const res = await api(isSignup ? 'signup' : 'login',
+        isSignup ? { id: id, password: pw, dept: auth.signupDept.value } : { id: id, password: pw });
+      saveSession(res.data);
+      await startApp(isSignup ? id + ' 계정을 만들었습니다. (' + res.data.dept + ')' : '');
+    } catch (err) {
+      authMessage(err.message, 'error');
+    } finally {
+      button.disabled = false;
+      button.textContent = label;
+    }
+  }
+
+  async function logout() {
+    const token = session && session.token;
+    clearSession();
+    if (token) {
+      fetch(API_URL, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify({ action: 'logout', token: token }) }).catch(function () { /* 무시 */ });
+    }
+    if (editing) stopEdit();
+    historyId = '';
+    showAuth('로그아웃했습니다.', 'info');
+  }
+
+  /** 권한에 맞게 화면을 바꾼다. 화면에서 숨기는 것은 보조이고, 실제 제한은 서버가 한다. */
+  function applyRole() {
+    const admin = isAdmin();
+    auth.userName.textContent = session.id;
+    auth.userRole.textContent = admin ? '관리자 · 전체 부서' : session.dept + ' · 조회 전용';
+    auth.userRole.className = 'role-badge' + (admin ? ' admin' : '');
+    ui.formCard.hidden = !admin;
+    ui.dept.disabled = !admin;
+    if (!admin) ui.dept.value = session.dept;
+  }
+
+  // ───────────── 시작 ─────────────
+
+  async function startApp(welcome) {
+    auth.view.hidden = true;
+    auth.app.hidden = false;
+    auth.userBar.hidden = false;
+    showMessage(welcome || '', 'success');
+    ui.summaryBody.replaceChildren(emptyRow(6, '불러오는 중…'));
+    ui.listBody.replaceChildren(emptyRow(LIST_COLS, '불러오는 중…'));
+    ui.historyBody.replaceChildren(emptyRow(HISTORY_COLS, '불러오는 중…'));
+    ui.form.reset();
+    ui.deleted.checked = false;
     ui.eDate.value = todayInYear();
-    try { ui.eAuthor.value = localStorage.getItem(AUTHOR_KEY) || ''; } catch (err) { /* 무시 */ }
+    try { ui.eAuthor.value = localStorage.getItem(AUTHOR_KEY) || session.id; } catch (err) { ui.eAuthor.value = session.id; }
     try {
       const meta = await api('meta');
       fillSelect(ui.dept, meta.data.depts);
@@ -522,13 +661,26 @@
       fillSelect(ui.eDept, meta.data.depts);
       fillSelect(ui.eItem, meta.data.items);
     } catch (err) {
+      if (!session) return; // 로그인 만료로 로그인 화면으로 돌아감
       showMessage(err.message, 'error');
       ui.summaryBody.replaceChildren(emptyRow(6, '데이터를 불러오지 못했습니다.'));
       ui.listBody.replaceChildren(emptyRow(LIST_COLS, '데이터를 불러오지 못했습니다.'));
       ui.historyBody.replaceChildren(emptyRow(HISTORY_COLS, '데이터를 불러오지 못했습니다.'));
       return;
     }
-    await load();
+    applyRole();
+    await load({ keepMessage: true });
+  }
+
+  async function init() {
+    if (!session) { showAuth(); return; }
+    try {
+      const me = await api('me'); // 저장된 토큰이 아직 유효한지 서버에 확인
+      saveSession(Object.assign({}, session, me.data));
+      await startApp();
+    } catch (err) {
+      if (session) { clearSession(); showAuth(err.message, 'error'); }
+    }
   }
 
   // ───────────── 이벤트 ─────────────
@@ -547,8 +699,15 @@
   ui.reset.addEventListener('click', function () {
     ui.form.reset();
     ui.deleted.checked = false;
+    if (session && !isAdmin()) ui.dept.value = session.dept;
     load();
   });
+
+  auth.tabLogin.addEventListener('click', function () { authMessage(''); switchTab('login'); });
+  auth.tabSignup.addEventListener('click', function () { authMessage(''); switchTab('signup'); });
+  auth.loginForm.addEventListener('submit', function (e) { submitAuth(e, 'login'); });
+  auth.signupForm.addEventListener('submit', function (e) { submitAuth(e, 'signup'); });
+  auth.logout.addEventListener('click', logout);
 
   init();
 })();
