@@ -1,0 +1,11 @@
+# 비밀값·로컬 설정은 올리지 않는다
+.env
+.env.*
+.clasprc.json
+.claude/settings.local.json
+
+# OS·편집기
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
