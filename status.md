@@ -3,7 +3,7 @@
 마지막 갱신: 2026-12-14
 
 ## 현재 상태
-**9단계 진행 중 — 새 공개 저장소 team-budget-demo 에 올리고 Pages(main / docs) 설정.** 웹앱은 버전 3 "v1.0 조회·등록·수정·삭제·변경이력" (실행: 나 / 액세스: 모든 사용자)
+**전체 9단계 완료.** GitHub Pages 공개, 실제 웹앱(버전 3)과 연결 확인. 웹앱은 버전 3 "v1.0 조회·등록·수정·삭제·변경이력" (실행: 나 / 액세스: 모든 사용자)
 
 ## 단계 진행표
 
@@ -18,7 +18,7 @@
 | 6 | 삭제 | 완료 | - | 실제 웹앱: 삭제·재삭제 거부·삭제건 수정 거부·없는 ID 거부, 집행률에서 제외 |
 | 7 | 변경이력 확인 | 완료 | (선택) 화면에서 직접 확인 | 실제 웹앱: 등록→수정→삭제 이력, 동시 등록 5건 ID 중복 없음(E0034~E0038), 동시 삭제 5건 정상 |
 | 8 | Apps Script 배포 (최종) | 완료 | - | Claude가 ego 브라우저로 배포 (버전 3, 설명 v1.0). 로그인 없는 요청(GET/POST)으로 동작 확인 |
-| 9 | GitHub Pages 공개 | 진행 중 | - (Claude가 gh CLI로 저장소 생성·push·Pages 설정) | 공개 저장소 필요(무료 Pages) |
+| 9 | GitHub Pages 공개 | 완료 | - | Claude가 gh CLI로 공개 저장소 생성·push·Pages(main / docs) 설정. 빌드 성공, 공개 주소에서 실데이터 표시 확인 |
 
 상태 값: `대기` / `진행 중` / `사용자 확인 대기` / `완료`
 
@@ -31,7 +31,8 @@
 ## 알려진 정보
 - 웹앱 주소: `docs/config.js`의 `API_URL` (2026-12-14 개발용 첫 배포. 이후 "배포 관리 → 새 버전"으로 같은 주소 유지)
 - 테스트 메모: Windows `curl.exe`는 명령줄의 한글을 CP949로 보내 서버 필터가 안 맞는 것처럼 보임 → API 테스트는 Node `fetch` 등 UTF-8로 보낼 것
-- GitHub Pages 주소: (9단계 후 기록)
+- GitHub 저장소: https://github.com/wpcjfdlwlgod-netizen/team-budget-demo (공개)
+- GitHub Pages 주소: https://wpcjfdlwlgod-netizen.github.io/team-budget-demo/
 
 ## 작업 기록
 - 2026-12-14: prd.md, plan.md, status.md, CLAUDE.md 작성
